@@ -1,0 +1,45 @@
+name: agentgate
+
+# Local stack only. JDK, Maven, and PostgreSQL run in containers.
+# Port and datasource settings for each service live here, not in the image.
+
+services:
+  postgres:
+    image: postgres:17
+    container_name: agentgate-postgres
+    environment:
+      POSTGRES_DB: agentgate_orders
+      POSTGRES_USER: agentgate
+      POSTGRES_PASSWORD: agentgate
+    volumes:
+      - order-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentgate -d agentgate_orders"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  order-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: services/order-service
+        JAR_NAME: order-service
+    image: agentgate/order-service:local
+    container_name: agentgate-order-service
+    ports:
+      - "8081:8081"
+    environment:
+      SERVER_PORT: 8081
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/agentgate_orders
+      SPRING_DATASOURCE_USERNAME: agentgate
+      SPRING_DATASOURCE_PASSWORD: agentgate
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  order-data:

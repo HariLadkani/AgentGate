@@ -1,0 +1,7 @@
+.git
+**/.git/**
+**/target
+**/*.md
+.idea
+.vscode
+*.log
