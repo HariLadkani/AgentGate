@@ -6,8 +6,8 @@ ARG MODULE=services/order-service
 ARG JAR_NAME=order-service
 WORKDIR /src
 COPY pom.xml pom.xml
-COPY ${MODULE}/pom.xml ${MODULE}/pom.xml
-COPY ${MODULE}/src ${MODULE}/src
+# Maven reads every <module> in the parent pom, so all module directories must be present.
+COPY services services
 RUN mvn -B -pl "${MODULE}" -am package
 
 FROM eclipse-temurin:21-jre

@@ -8,13 +8,14 @@ services:
     image: postgres:17
     container_name: agentgate-postgres
     environment:
-      POSTGRES_DB: agentgate_orders
+      POSTGRES_DB: orders
       POSTGRES_USER: agentgate
       POSTGRES_PASSWORD: agentgate
     volumes:
       - order-data:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agentgate -d agentgate_orders"]
+      test: ["CMD-SHELL", "pg_isready -U agentgate -d orders"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -34,7 +35,28 @@ services:
     environment:
       SERVER_PORT: 8081
       SPRING_PROFILES_ACTIVE: postgres
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/agentgate_orders
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/orders
+      SPRING_DATASOURCE_USERNAME: agentgate
+      SPRING_DATASOURCE_PASSWORD: agentgate
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  product-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: services/product-service
+        JAR_NAME: product-service
+    image: agentgate/product-service:local
+    container_name: agentgate-product-service
+    ports:
+      - "8082:8082"
+    environment:
+      SERVER_PORT: 8082
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/products
       SPRING_DATASOURCE_USERNAME: agentgate
       SPRING_DATASOURCE_PASSWORD: agentgate
     depends_on:

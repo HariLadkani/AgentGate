@@ -20,6 +20,7 @@
 
   <modules>
     <module>services/order-service</module>
+    <module>services/product-service</module>
   </modules>
 
   <properties>
