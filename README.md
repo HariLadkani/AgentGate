@@ -28,16 +28,20 @@ The product service runs on port 8082 with the same `/swagger-ui.html` and `/act
 
 `docker compose build` compiles the service and runs its tests inside the image. Nothing from this stack is installed on Windows.
 
-Create an order:
+Create a product with stock, then order it:
 
 ```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8082/api/v1/products `
+  -ContentType "application/json" `
+  -Body '{"sku":"SKU-TEE-BLK-M","name":"Black tee","price":19.99,"currency":"USD","initialQuantity":10}'
+
 Invoke-RestMethod -Method Post -Uri http://localhost:8081/api/v1/orders `
   -Headers @{ "Idempotency-Key" = "demo-1"; "X-Agent-Id" = "agent-checkout" } `
   -ContentType "application/json" `
-  -Body '{"customerId":"cust-1001","currency":"USD","lines":[{"sku":"SKU-TEE-BLK-M","quantity":2,"unitPrice":19.99}]}'
+  -Body '{"customerId":"cust-1001","currency":"USD","lines":[{"sku":"SKU-TEE-BLK-M","quantity":2}]}'
 ```
 
-Sending the same `Idempotency-Key` again returns the original order. That is how an agent retry stays safe.
+Sending the same `Idempotency-Key` again returns the original order and does not take stock again. That is how an agent retry stays safe.
 
 Stop the stack with `docker compose down`. `docker compose down -v` also deletes the database volume.
 
@@ -64,7 +68,26 @@ The database user and password are `agentgate`. They are for this local compose 
 | `POST /api/v1/orders/{id}/start-fulfillment` | `PAID` to `FULFILLING`. |
 | `POST /api/v1/orders/{id}/ship` | `FULFILLING` to `SHIPPED`. |
 | `POST /api/v1/orders/{id}/deliver` | `SHIPPED` to `DELIVERED`. |
-| `POST /api/v1/orders/{id}/cancel` | Cancel from `CREATED` or `PAID`. Body `{"reason":"..."}` is optional. |
+| `POST /api/v1/orders/{id}/cancel` | Cancel from `CREATED` or `PAID` and put the stock back. Body `{"reason":"..."}` is optional. Repeating it on a cancelled order only repeats the stock release. |
+
+### Orders and stock
+
+Humans and agents create orders through the same `POST /api/v1/orders`. Order lines carry only `sku` and `quantity`. The price comes from the product service.
+
+1. The order service generates the order id and calls `POST /api/v1/reservations` on the product service with every line.
+2. The product service checks that each SKU exists, is `ACTIVE`, and is priced in the order's currency. It then takes the stock for all lines in one transaction and returns the current prices. If any line fails, nothing is taken.
+3. The order service saves the order with those prices. If the save fails, it releases the reservation.
+4. Cancelling an order calls `DELETE /api/v1/reservations/{orderId}`, which puts the stock back.
+
+Both product service calls are keyed by order id, so the order service retries each once after a timeout or server error without taking or returning stock twice.
+
+| Outcome | Status |
+| --- | --- |
+| Not enough stock, or product inactive | 409, with `sku`, and `available` and `requested` for stock |
+| Unknown SKU, or wrong currency | 400 |
+| Product service unreachable after one retry | 503. Retry with the same `Idempotency-Key`. |
+
+Known gap: if the order service stops after the stock is reserved but before the order is saved, that stock stays reserved with no order. Nothing cleans it up yet.
 
 ## Products
 
@@ -79,9 +102,9 @@ The product service owns each product's SKU, price, status, and stock. Every pro
 | `PUT /api/v1/products/{sku}/image` | Set the photo link with `{"imageUrl": "https://..."}`, or remove it with `{"imageUrl": null}`. |
 | `POST /api/v1/products/{sku}/activate` | Make the product available. |
 | `POST /api/v1/products/{sku}/deactivate` | Stop selling it. |
-| `POST /api/v1/products/{sku}/inventory/adjustments` | Body `{"delta": 5}` adds stock, `{"delta": -2}` removes it. Returns 409 if stock would go below zero. |
-
-The order service does not call the product service yet. Orders still accept the caller's SKU and price.
+| `POST /api/v1/products/{sku}/inventory/adjustments` | Body `{"delta": 5}` adds stock, `{"delta": -2}` removes it. Returns 409 if stock would go below zero. Use it to restock or correct stock. |
+| `POST /api/v1/reservations` | Take stock for an order. Body `{"orderId": "...", "currency": "USD", "lines": [{"sku": "...", "quantity": 2}]}`. All lines or none. Repeating the same request returns the same reservation. |
+| `DELETE /api/v1/reservations/{orderId}` | Put an order's stock back. Repeating it does nothing. |
 
 ## Layout
 

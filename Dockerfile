@@ -24,5 +24,5 @@ USER app
 ENV SERVER_PORT=8080
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=40s --retries=6 \
-    CMD curl -fsS "http://127.0.0.1:$${SERVER_PORT}/actuator/health" || exit 1
+    CMD curl -fsS "http://127.0.0.1:${SERVER_PORT}/actuator/health" || exit 1
 ENTRYPOINT ["java", "-XX:MaxRAMPercentage=75", "-jar", "/app/service.jar"]

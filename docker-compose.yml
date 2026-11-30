@@ -38,8 +38,11 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/orders
       SPRING_DATASOURCE_USERNAME: agentgate
       SPRING_DATASOURCE_PASSWORD: agentgate
+      PRODUCT_SERVICE_URL: http://product-service:8082
     depends_on:
       postgres:
+        condition: service_healthy
+      product-service:
         condition: service_healthy
 
   product-service:

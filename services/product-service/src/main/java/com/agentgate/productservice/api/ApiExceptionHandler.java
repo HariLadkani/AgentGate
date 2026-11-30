@@ -3,6 +3,8 @@ package com.agentgate.productservice.api;
 import com.agentgate.productservice.domain.DuplicateSkuException;
 import com.agentgate.productservice.domain.InsufficientStockException;
 import com.agentgate.productservice.domain.ProductNotFoundException;
+import com.agentgate.productservice.domain.ProductUnavailableException;
+import com.agentgate.productservice.domain.ReservationConflictException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -32,15 +34,36 @@ public class ApiExceptionHandler {
     public ProblemDetail insufficientStock(InsufficientStockException ex) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
         problem.setTitle("Insufficient stock");
+        if (ex.getSku() != null) {
+            problem.setProperty("sku", ex.getSku());
+        }
         problem.setProperty("available", ex.getAvailable());
         problem.setProperty("requested", ex.getRequested());
+        return problem;
+    }
+
+    @ExceptionHandler(ProductUnavailableException.class)
+    public ProblemDetail unavailable(ProductUnavailableException ex) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        problem.setTitle("Product unavailable");
+        problem.setProperty("sku", ex.getSku());
+        return problem;
+    }
+
+    @ExceptionHandler(ReservationConflictException.class)
+    public ProblemDetail reservationConflict(ReservationConflictException ex) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, ex.getMessage());
+        problem.setTitle("Reservation conflict");
+        problem.setProperty("orderId", ex.getOrderId());
         return problem;
     }
 
     @ExceptionHandler(DataIntegrityViolationException.class)
     public ProblemDetail dataConflict(DataIntegrityViolationException ex) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(
-                HttpStatus.CONFLICT, "Request conflicts with existing product data, such as a duplicate SKU.");
+                HttpStatus.CONFLICT,
+                "Request conflicts with existing product data, such as a duplicate SKU or a concurrent "
+                        + "reservation for the same order. Retry the request.");
         problem.setTitle("Product conflict");
         return problem;
     }

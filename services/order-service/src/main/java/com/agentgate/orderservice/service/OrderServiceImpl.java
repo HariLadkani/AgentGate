@@ -3,32 +3,51 @@ package com.agentgate.orderservice.service;
 import com.agentgate.orderservice.api.dto.CreateOrderRequest;
 import com.agentgate.orderservice.api.dto.OrderLineRequest;
 import com.agentgate.orderservice.api.dto.OrderResponse;
+import com.agentgate.orderservice.client.ProductClient;
 import com.agentgate.orderservice.domain.OrderEntity;
 import com.agentgate.orderservice.domain.OrderNotFoundException;
+import com.agentgate.orderservice.domain.OrderStatus;
 import com.agentgate.orderservice.persistence.OrderRepository;
+import java.math.BigDecimal;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
+/**
+ * Creating and cancelling an order call the product service. Those calls run outside a database
+ * transaction, so no connection is held while waiting on the network.
+ *
+ * Known gap: if this process stops after stock is reserved but before the order is saved,
+ * the reservation stays behind with no order. Nothing cleans it up yet.
+ */
 @Service
 public class OrderServiceImpl implements OrderService {
 
     private static final Logger log = LoggerFactory.getLogger(OrderServiceImpl.class);
 
     private final OrderRepository orders;
+    private final ProductClient productClient;
+    private final TransactionTemplate transaction;
 
-    public OrderServiceImpl(OrderRepository orders) {
+    public OrderServiceImpl(
+            OrderRepository orders, ProductClient productClient, PlatformTransactionManager transactionManager) {
         this.orders = orders;
+        this.productClient = productClient;
+        this.transaction = new TransactionTemplate(transactionManager);
     }
 
     @Override
-    @Transactional
     public CreateOrderResult create(CreateOrderRequest request, String idempotencyKey, String agentId) {
         if (request.lines() == null || request.lines().isEmpty()) {
             throw new IllegalArgumentException("Order must contain at least one line");
@@ -42,25 +61,39 @@ public class OrderServiceImpl implements OrderService {
             throw new IllegalArgumentException("X-Agent-Id must be 64 characters or fewer");
         }
         if (key != null) {
-            var existing = orders.findByIdempotencyKey(key);
+            Optional<OrderResponse> existing = findByIdempotencyKey(key);
             if (existing.isPresent()) {
-                log.info("Reused order {} for idempotency key {}", existing.get().getId(), key);
-                return new CreateOrderResult(OrderMapper.toResponse(existing.get()), false);
+                log.info("Reused order {} for idempotency key {}", existing.get().id(), key);
+                return new CreateOrderResult(existing.get(), false);
             }
         }
 
-        OrderEntity order = new OrderEntity(
-                UUID.randomUUID(),
-                request.customerId().trim(),
-                request.currency().trim().toUpperCase(Locale.ROOT),
-                key,
-                agent);
-        for (OrderLineRequest line : request.lines()) {
-            order.addLine(line.sku().trim(), line.quantity(), line.unitPrice());
+        UUID orderId = UUID.randomUUID();
+        String currency = request.currency().trim().toUpperCase(Locale.ROOT);
+        Map<String, BigDecimal> prices = productClient.reserve(orderId, currency, request.lines());
+
+        try {
+            OrderResponse saved = transaction.execute(status -> {
+                OrderEntity order = new OrderEntity(orderId, request.customerId().trim(), currency, key, agent);
+                for (OrderLineRequest line : request.lines()) {
+                    String sku = line.sku().trim();
+                    order.addLine(sku, line.quantity(), prices.get(sku));
+                }
+                return OrderMapper.toResponse(orders.saveAndFlush(order));
+            });
+            log.info("Created order {} for customer {}", orderId, request.customerId().trim());
+            return new CreateOrderResult(saved, true);
+        } catch (RuntimeException ex) {
+            releaseAfterFailedCreate(orderId);
+            if (key != null && ex instanceof DataIntegrityViolationException) {
+                // A concurrent request with the same Idempotency-Key saved its order first.
+                Optional<OrderResponse> winner = findByIdempotencyKey(key);
+                if (winner.isPresent()) {
+                    return new CreateOrderResult(winner.get(), false);
+                }
+            }
+            throw ex;
         }
-        OrderEntity saved = orders.saveAndFlush(order);
-        log.info("Created order {} for customer {}", saved.getId(), saved.getCustomerId());
-        return new CreateOrderResult(OrderMapper.toResponse(saved), true);
     }
 
     @Override
@@ -104,10 +137,23 @@ public class OrderServiceImpl implements OrderService {
         return transition(orderId, OrderEntity::markDelivered, "Delivered");
     }
 
+    /**
+     * Cancels the order, then puts its stock back. Cancelling an already cancelled order only repeats
+     * the stock release, so a caller can retry after the product service was unreachable.
+     */
     @Override
-    @Transactional
     public OrderResponse cancel(UUID orderId, String reason) {
-        return transition(orderId, order -> order.cancel(reason), "Cancelled");
+        OrderResponse cancelled = transaction.execute(status -> {
+            OrderEntity order = orders.findById(orderId).orElseThrow(() -> new OrderNotFoundException(orderId));
+            if (order.getStatus() != OrderStatus.CANCELLED) {
+                order.cancel(reason);
+                orders.saveAndFlush(order);
+                log.info("Cancelled order {}", orderId);
+            }
+            return OrderMapper.toResponse(order);
+        });
+        productClient.release(orderId);
+        return cancelled;
     }
 
     private OrderResponse transition(UUID orderId, Consumer<OrderEntity> action, String event) {
@@ -116,6 +162,18 @@ public class OrderServiceImpl implements OrderService {
         orders.saveAndFlush(order);
         log.info("{} for order {}", event, orderId);
         return OrderMapper.toResponse(order);
+    }
+
+    private Optional<OrderResponse> findByIdempotencyKey(String key) {
+        return transaction.execute(status -> orders.findByIdempotencyKey(key).map(OrderMapper::toResponse));
+    }
+
+    private void releaseAfterFailedCreate(UUID orderId) {
+        try {
+            productClient.release(orderId);
+        } catch (RuntimeException releaseFailure) {
+            log.error("Order {} was not saved and its reserved stock could not be released", orderId, releaseFailure);
+        }
     }
 
     private static String blankToNull(String value) {
